@@ -3,6 +3,8 @@ from typing import Union
 import astropy
 from astroquery.jplhorizons import Horizons
 from astropy.time import Time, TimeDelta
+from astropy.utils.iers import conf as iers_conf
+from erfa import ErfaWarning
 import astropy.units as u
 from astropy.table import vstack
 
@@ -10,12 +12,24 @@ import re
 import math
 import numpy as np
 import pandas as pd
+import warnings
 from tudatpy.astro import time_representation
 from tudatpy.astro.time_representation import DateTime
 from typing import Union, List, Any
 import datetime
 
 from tudatpy import constants
+
+# Calendar strings stored on Horizons query objects by this class.
+_HORIZONS_EPOCH_STRING_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+
+# TDB-UTC after 2017 is ~69.184 s; used only in the documented fallback description.
+_FUTURE_LEAP_SECOND_WARNING = (
+    "TDB to UTC conversion for Horizons ephemerides uses astropy's leap-second "
+    "table, which holds TAI-UTC constant after the last published leap second. "
+    "Results for dates beyond that table may be off by future leap seconds "
+    "(see issues #1098 and #1103)."
+)
 
 
 class HorizonsQuery:
@@ -591,6 +605,58 @@ class HorizonsQuery:
         times: Any = self._convert_time_to_astropy((np.array(times))).jd
         return times
 
+    @staticmethod
+    def _convert_tdb_time_to_utc(tdb_time: Time) -> Time:
+        """Convert a TDB ``Time`` to UTC using astropy/ERFA leap seconds.
+
+        Tudat's SOFA-based converter rejects dates after the end of its leap-second
+        table (typically 2029; see issue #1098). Astropy still converts those dates
+        by holding TAI-UTC at the last published leap second, which is the usual
+        prediction until a new leap second is announced. For dates covered by the
+        leap-second table the result is the standard TDB-UTC conversion.
+        """
+        # Leap seconds are bundled with astropy; do not download IERS tables.
+        with iers_conf.set_temp("auto_download", False):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ErfaWarning)
+                utc_time = tdb_time.utc
+
+        if any("dubious year" in str(warning.message).lower() for warning in caught):
+            warnings.warn(_FUTURE_LEAP_SECOND_WARNING, UserWarning, stacklevel=3)
+
+        return utc_time
+
+    @staticmethod
+    def _convert_horizons_epochs_tdb_to_utc(epochs):
+        """Convert Horizons query epochs from TDB to UTC.
+
+        ``HorizonsQuery`` stores epochs in TDB so that vector queries match the
+        Horizons vectors API. Astroquery's ``ephemerides()`` interprets the same
+        field as UTC.
+        """
+        if isinstance(epochs, dict):
+            converted = dict(epochs)
+            range_keys = [key for key in ("start", "stop") if key in converted]
+            if range_keys:
+                tdb_time = Time(
+                    [converted[key] for key in range_keys],
+                    format="iso",
+                    scale="tdb",
+                    precision=9,
+                )
+                utc_time = HorizonsQuery._convert_tdb_time_to_utc(tdb_time)
+                for index, key in enumerate(range_keys):
+                    converted[key] = utc_time[index].strftime(_HORIZONS_EPOCH_STRING_FORMAT)
+            return converted
+
+        tdb_time = Time(epochs, format="jd", scale="tdb", precision=9)
+        utc_jd = np.asarray(HorizonsQuery._convert_tdb_time_to_utc(tdb_time).jd, dtype=float)
+        if np.ndim(epochs) == 0 and not isinstance(epochs, (list, tuple, np.ndarray)):
+            return float(utc_jd)
+        if isinstance(epochs, (list, tuple)):
+            return utc_jd.tolist()
+        return utc_jd
+
     def _interpret_timestep(
         self,
         timestep: str,
@@ -966,6 +1032,12 @@ class HorizonsQuery:
         Note that these values are not real observations but are generated from the
         Horizons ephemeris model.
 
+        Query epochs are stored in TDB (seconds since J2000 TDB, matching the rest
+        of this class) and are converted to UTC before calling astroquery, which
+        interprets ephemerides epochs as UTC. Conversion uses astropy so dates
+        beyond Tudat's leap-second table still succeed; after the last published
+        leap second, TAI-UTC is held constant.
+
         A number of quantities can be retrieved; their definitions can be found in the
         `Horizons System Manual <https://ssd.jpl.nasa.gov/horizons/manual.html#obsquan>`_.
         By default, all available quantities are retrieved.
@@ -999,15 +1071,21 @@ class HorizonsQuery:
 
         res_list = []
         for query in self.queries:
-            # Astroquery's ephemerides function expects UTC times for its epochs.
-            # The __init__ method of this class already prepares the query.epochs
-            # in a format that astroquery can handle directly.
-            res = query.ephemerides(
-                refsystem=reference_system,
-                extra_precision=extra_precision,
-                *args,
-                **kwargs,
-            )
+            # Astroquery's ephemerides function expects UTC times, but query
+            # epochs are stored as TDB (matching the vectors API). Convert a
+            # copy for this call and restore TDB afterwards so cartesian()
+            # queries are unaffected.
+            original_epochs = query.epochs
+            query.epochs = self._convert_horizons_epochs_tdb_to_utc(original_epochs)
+            try:
+                res = query.ephemerides(
+                    refsystem=reference_system,
+                    extra_precision=extra_precision,
+                    *args,
+                    **kwargs,
+                )
+            finally:
+                query.epochs = original_epochs
 
             # Use the helper function to parse each time string individually
             horizons_utc_array = res["datetime_str"].data
