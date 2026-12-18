@@ -606,25 +606,62 @@ class HorizonsQuery:
         return times
 
     @staticmethod
-    def _convert_tdb_time_to_utc(tdb_time: Time) -> Time:
-        """Convert a TDB ``Time`` to UTC using astropy/ERFA leap seconds.
+    def _convert_time_scale_with_astropy(time: Time, output_scale: str) -> Time:
+        """Convert an astropy ``Time`` using astropy/ERFA leap seconds.
 
         Tudat's SOFA-based converter rejects dates after the end of its leap-second
         table (typically 2029; see issue #1098). Astropy still converts those dates
         by holding TAI-UTC at the last published leap second, which is the usual
         prediction until a new leap second is announced. For dates covered by the
-        leap-second table the result is the standard TDB-UTC conversion.
+        leap-second table the result is the standard conversion.
         """
         # Leap seconds are bundled with astropy; do not download IERS tables.
         with iers_conf.set_temp("auto_download", False):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", ErfaWarning)
-                utc_time = tdb_time.utc
+                converted = getattr(time, output_scale.lower())
 
         if any("dubious year" in str(warning.message).lower() for warning in caught):
             warnings.warn(_FUTURE_LEAP_SECOND_WARNING, UserWarning, stacklevel=3)
 
-        return utc_time
+        return converted
+
+    @staticmethod
+    def _convert_tdb_time_to_utc(tdb_time: Time) -> Time:
+        """Convert a TDB ``Time`` to UTC using astropy/ERFA leap seconds."""
+        return HorizonsQuery._convert_time_scale_with_astropy(tdb_time, "utc")
+
+    @staticmethod
+    def _convert_epoch_seconds_or_astropy(
+        input_scale,
+        output_scale,
+        input_value: float,
+        converter=None,
+    ) -> float:
+        """Convert seconds since J2000, falling back to astropy past Tudat's leap table."""
+        if converter is None:
+            converter = time_representation.default_time_scale_converter()
+        try:
+            return converter.convert_time(
+                input_scale=input_scale,
+                output_scale=output_scale,
+                input_value=input_value,
+            )
+        except RuntimeError:
+            scale_names = {
+                time_representation.utc_scale: "utc",
+                time_representation.tdb_scale: "tdb",
+            }
+            input_name = scale_names.get(input_scale)
+            output_name = scale_names.get(output_scale)
+            if input_name is None or output_name is None:
+                raise
+            julian_day = input_value / constants.JULIAN_DAY + constants.JULIAN_DAY_ON_J2000
+            converted = HorizonsQuery._convert_time_scale_with_astropy(
+                Time(julian_day, format="jd", scale=input_name, precision=9),
+                output_name,
+            )
+            return float((converted.jd - constants.JULIAN_DAY_ON_J2000) * constants.JULIAN_DAY)
 
     @staticmethod
     def _convert_horizons_epochs_tdb_to_utc(epochs):
@@ -912,6 +949,8 @@ class HorizonsQuery:
 
         This function takes an astropy Table (which must contain a 'datetime_jd' column
         from Astroquery) and adds 'epoch_seconds_TDB' and 'epoch_seconds_UTC' columns.
+        Dates beyond Tudat's leap-second table are converted with astropy instead of
+        raising (TAI-UTC is held at the last published leap second).
 
         Parameters
         ----------
@@ -953,12 +992,15 @@ class HorizonsQuery:
         if input_scale.upper() == "UTC":
             augmented_table["epoch_seconds_UTC"] = naive_seconds
 
-            # Convert UTC to TDB
+            # Convert UTC to TDB. Tudat rejects dates after its leap-second table;
+            # fall back to astropy, which holds TAI-UTC at the last published leap
+            # second (see issues #1098 and #1103).
             augmented_table["epoch_seconds_TDB"] = [
-                time_scale_converter.convert_time(
-                    input_scale=time_representation.utc_scale,
-                    output_scale=time_representation.tdb_scale,
-                    input_value=t_utc,
+                self._convert_epoch_seconds_or_astropy(
+                    time_representation.utc_scale,
+                    time_representation.tdb_scale,
+                    t_utc,
+                    converter=time_scale_converter,
                 )
                 for t_utc in naive_seconds
             ]
@@ -968,10 +1010,11 @@ class HorizonsQuery:
 
             # Convert TDB to UTC
             augmented_table["epoch_seconds_UTC"] = [
-                time_scale_converter.convert_time(
-                    input_scale=time_representation.tdb_scale,
-                    output_scale=time_representation.utc_scale,
-                    input_value=t_tdb,
+                self._convert_epoch_seconds_or_astropy(
+                    time_representation.tdb_scale,
+                    time_representation.utc_scale,
+                    t_tdb,
+                    converter=time_scale_converter,
                 )
                 for t_tdb in naive_seconds
             ]
@@ -1059,7 +1102,8 @@ class HorizonsQuery:
         -------
         astropy.table.Table
             An Astropy table containing the processed output from Horizons, with added
-            columns for UTC and TDB time scales in seconds since J2000.
+            columns for UTC and TDB time scales in seconds since J2000. Horizons
+            ephemerides tags are UTC; TDB is obtained by converting those UTC times.
 
         Raises
         ------
@@ -1074,10 +1118,11 @@ class HorizonsQuery:
             # Astroquery's ephemerides function expects UTC times, but query
             # epochs are stored as TDB (matching the vectors API). Convert a
             # copy for this call and restore TDB afterwards so cartesian()
-            # queries are unaffected.
+            # queries are unaffected. Conversion is inside the try so a
+            # conversion failure also restores the original TDB epochs.
             original_epochs = query.epochs
-            query.epochs = self._convert_horizons_epochs_tdb_to_utc(original_epochs)
             try:
+                query.epochs = self._convert_horizons_epochs_tdb_to_utc(original_epochs)
                 res = query.ephemerides(
                     refsystem=reference_system,
                     extra_precision=extra_precision,
