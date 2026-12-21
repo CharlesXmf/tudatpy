@@ -728,11 +728,16 @@ getObservationSimulationSettingsFromObservations(
                                 nullptr,
                                 singleObservationSets.at( i )->getAncillarySettings( ) );
 
-                // Add dependent variables
+                // Add dependent variables, including settings whose size is not yet resolved
+                // (deferred `light_time_correction_components`). Those live on
+                // `deferredSettings_` rather than `settingsList_`, so omitting them here drops
+                // them from pre-fit residual/dependent-variable computation.
                 if( singleObservationSets.at( i )->getDependentVariableBookkeeping( ) != nullptr )
                 {
                     std::vector< std::shared_ptr< ObservationDependentVariableSettings > > dependentVariablesList =
-                            singleObservationSets.at( i )->getDependentVariableBookkeeping( )->getDependentVariableSettings( );
+                            singleObservationSets.at( i )
+                                    ->getDependentVariableBookkeeping( )
+                                    ->getDependentVariableSettingsIncludingDeferred( );
                     if( dependentVariablesList.size( ) > 0 )
                     {
                         addDependentVariableToSingleObservationSimulationSettings< TimeType >( singleSetSimulationSettings,
@@ -815,19 +820,21 @@ void computeResidualsAndDependentVariables(
             for( unsigned int setIndex = 0; setIndex < linkEndsIt.second.size( ); setIndex++ )
             {
                 // Retrieve dependent variables for current single observation set
-                std::vector< Eigen::VectorXd > computedDependentVariables =
-                        linkEndsIt.second.at( setIndex )->getObservationsDependentVariables( );
+                std::shared_ptr< observation_models::SingleObservationSet< ObservationScalarType, TimeType > > originalObservationSet =
+                        observationCollection->getObservationsSets( ).at( observableIt.first ).at( linkEndsIt.first ).at( setIndex );
+                std::shared_ptr< observation_models::SingleObservationSet< ObservationScalarType, TimeType > > computedObservationSet =
+                        linkEndsIt.second.at( setIndex );
+                std::vector< Eigen::VectorXd > computedDependentVariables = computedObservationSet->getObservationsDependentVariables( );
                 if( computedDependentVariables.size( ) > 0 )
                 {
                     if( computedDependentVariables.at( 0 ).size( ) > 0 )
                     {
-                        // If dependent variables were computed for this observation set, add them to the corresponding single observation
-                        // set in the original observation collection
-                        observationCollection->getObservationsSets( )
-                                .at( observableIt.first )
-                                .at( linkEndsIt.first )
-                                .at( setIndex )
-                                ->setObservationsDependentVariables( computedDependentVariables );
+                        // Copy the simulated bookkeeping first so deferred settings resolved at
+                        // simulate-time (e.g. `light_time_correction_components`) have indices
+                        // and sizes that match the computed vectors. Then copy the values.
+                        originalObservationSet->setDependentVariableBookkeeping(
+                                computedObservationSet->getDependentVariableBookkeeping( ) );
+                        originalObservationSet->setObservationsDependentVariables( computedDependentVariables );
                     }
                 }
             }

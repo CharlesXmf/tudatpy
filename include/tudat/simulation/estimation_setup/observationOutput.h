@@ -124,6 +124,16 @@ public:
         return settingsList_;
     }
 
+    //! Resolved settings plus any still-deferred settings (e.g. `light_time_correction_components`
+    //! whose size has not yet been taken from an observation model). Used when cloning bookkeeping
+    //! into observation simulation settings for a pre-fit residual/dependent-variable pass.
+    std::vector< std::shared_ptr< ObservationDependentVariableSettings > > getDependentVariableSettingsIncludingDeferred( ) const
+    {
+        std::vector< std::shared_ptr< ObservationDependentVariableSettings > > allSettings = settingsList_;
+        allSettings.insert( allSettings.end( ), deferredSettings_.begin( ), deferredSettings_.end( ) );
+        return allSettings;
+    }
+
     int getTotalDependentVariableSize( ) const
     {
         return totalDependentVariableSize_;

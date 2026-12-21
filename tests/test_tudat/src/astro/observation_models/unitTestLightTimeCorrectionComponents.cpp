@@ -139,6 +139,8 @@ BOOST_AUTO_TEST_CASE( testClearSettingsClearsDeferredLightTimeComponents )
             std::make_shared< ObservationDependentVariableBookkeeping >( one_way_range, LinkDefinition( linkEnds ) );
     bookkeeping->addDependentVariables( { lightTimeCorrectionComponentsDependentVariable( transmitter, receiver ) } );
     BOOST_REQUIRE_EQUAL( bookkeeping->getDeferredSettings( ).size( ), 1 );
+    BOOST_REQUIRE_EQUAL( bookkeeping->getDependentVariableSettings( ).size( ), 0 );
+    BOOST_REQUIRE_EQUAL( bookkeeping->getDependentVariableSettingsIncludingDeferred( ).size( ), 1 );
 
     bookkeeping->clearSettings( );
     BOOST_CHECK( bookkeeping->getDeferredSettings( ).empty( ) );
@@ -639,6 +641,134 @@ BOOST_AUTO_TEST_CASE( testAngularPositionCorrectionComponents )
     BOOST_REQUIRE_EQUAL( dependentVariableHistory.begin( )->second.size( ), 1 );
     BOOST_CHECK( dependentVariableHistory.begin( )->second( 0 ) == dependentVariableHistory.begin( )->second( 0 ) );
     BOOST_CHECK_GT( dependentVariableHistory.begin( )->second( 0 ), 0.0 );
+}
+
+//! Verifies that `light_time_correction_components` added to an existing observation collection
+//! (pre-fit residual path) is actually computed by `computeResidualsAndDependentVariables`.
+//!
+//! This is the collection-first workflow: simulate or ingest observations, request the dependent
+//! variable on the collection, then compute residuals/dependent variables without going through
+//! `addDependentVariablesToObservationSimulationSettings` on the original simulation settings.
+//! The dependent variable is deferred until an observation model is available, so the pre-fit
+//! path must copy deferred settings into the reconstructed simulation settings and copy the
+//! resolved bookkeeping back onto the original collection.
+BOOST_AUTO_TEST_CASE( testLightTimeCorrectionComponentsPrefitDependentVariables )
+{
+    loadStandardSpiceKernels( );
+
+    std::vector< std::string > bodyNames{ "Earth", "Moon", "Sun" };
+    const double initialEphemerisTime = 1.0E7;
+    BodyListSettings bodySettings = getDefaultBodySettings( bodyNames, "Earth" );
+
+    bodySettings.addSettings( "MoonOrbiter" );
+    Eigen::Vector6d keplerElements = Eigen::Vector6d::Zero( );
+    keplerElements( 0 ) = 2.0E6;
+    keplerElements( 1 ) = 0.1;
+    keplerElements( 2 ) = 1.0;
+    bodySettings.at( "MoonOrbiter" )->ephemerisSettings =
+            keplerEphemerisSettings( keplerElements, 0.0, getBodyGravitationalParameter( "Moon" ), "Moon" );
+
+    SystemOfBodies bodies = createSystemOfBodies( bodySettings );
+    createGroundStation( bodies.at( "Earth" ), "Station1", ( Eigen::Vector3d( ) << 0.0, 0.35, 0.0 ).finished( ), geodetic_position );
+
+    LinkEnds linkEnds;
+    linkEnds[ transmitter ] = LinkEndId( std::make_pair( "Earth", "Station1" ) );
+    linkEnds[ receiver ] = LinkEndId( std::make_pair( "MoonOrbiter", "" ) );
+
+    std::vector< double > observationTimes;
+    for( int i = 0; i < 5; i++ )
+    {
+        observationTimes.push_back( initialEphemerisTime + 1000.0 + i * 100.0 );
+    }
+
+    std::shared_ptr< LightTimeCorrectionSettings > sunCorrection =
+            std::make_shared< FirstOrderRelativisticLightTimeCorrectionSettings >( std::vector< std::string >{ "Sun" } );
+    std::vector< std::shared_ptr< LightTimeCorrectionSettings > > correctionSettings{ sunCorrection };
+
+    std::shared_ptr< ObservationDependentVariableSettings > lightTimeSettings =
+            lightTimeCorrectionComponentsDependentVariable( transmitter, receiver );
+    std::shared_ptr< ObservationDependentVariableSettings > elevationSettings =
+            elevationAngleDependentVariable( transmitter, LinkEndId( std::make_pair( "Earth", "Station1" ) ) );
+
+    // Reference: light-time correction components requested on the simulation settings (path that already works).
+    SimulationOutputs simulatedWithDependentVariables =
+            simulateRangeObservable( one_way_range, bodies, linkEnds, observationTimes, correctionSettings, lightTimeSettings );
+
+    std::shared_ptr< ObservationModelSettings > observationSettings =
+            std::make_shared< ObservationModelSettings >( one_way_range, linkEnds, correctionSettings );
+    std::vector< std::shared_ptr< ObservationSimulatorBase< double, double > > > observationSimulators =
+            createObservationSimulators( std::vector< std::shared_ptr< ObservationModelSettings > >{ observationSettings }, bodies );
+
+    // Prefit collection: observations exist first, dependent variables are added afterwards.
+    std::shared_ptr< TabulatedObservationSimulationSettings<> > simulationSettings =
+            std::make_shared< TabulatedObservationSimulationSettings<> >( one_way_range, linkEnds, observationTimes, receiver );
+    std::shared_ptr< ObservationCollection<> > observedCollection = simulateObservations< double, double >(
+            std::vector< std::shared_ptr< ObservationSimulationSettings< double > > >{ simulationSettings },
+            observationSimulators,
+            bodies );
+
+    observedCollection->clearDependentVariableValues( );
+    observedCollection->addDependentVariable( lightTimeSettings );
+    observedCollection->addDependentVariable( elevationSettings );
+
+    std::shared_ptr< SingleObservationSet< double, double > > observedSet =
+            observedCollection->getSingleLinkAndTypeObservationSets( one_way_range, LinkDefinition( linkEnds ) ).at( 0 );
+    BOOST_REQUIRE( observedSet->getDependentVariableBookkeeping( ) != nullptr );
+    BOOST_REQUIRE_EQUAL( observedSet->getDependentVariableBookkeeping( )->getDeferredSettings( ).size( ), 1 );
+    BOOST_CHECK_EQUAL( observedSet->getDependentVariableBookkeeping( )->getDependentVariableSettings( ).size( ), 1 );
+
+    // Reconstructing simulation settings from the collection must keep the deferred light-time
+    // correction components request, not only already-resolved settings such as elevation.
+    std::vector< std::shared_ptr< ObservationSimulationSettings< double > > > reconstructedSettings =
+            getObservationSimulationSettingsFromObservations( observedCollection, bodies );
+    BOOST_REQUIRE_EQUAL( reconstructedSettings.size( ), 1 );
+    std::vector< std::shared_ptr< ObservationDependentVariableSettings > > reconstructedDependentVariables =
+            reconstructedSettings.at( 0 )->getObservationDependentVariableBookkeeping( )->getDependentVariableSettingsIncludingDeferred( );
+    BOOST_REQUIRE_EQUAL( reconstructedDependentVariables.size( ), 2 );
+    bool reconstructedLightTimeRequest = false;
+    bool reconstructedElevationRequest = false;
+    for( const auto& settings : reconstructedDependentVariables )
+    {
+        if( settings->variableType_ == light_time_correction_components )
+        {
+            reconstructedLightTimeRequest = true;
+        }
+        else if( settings->variableType_ == station_elevation_angle )
+        {
+            reconstructedElevationRequest = true;
+        }
+    }
+    BOOST_CHECK( reconstructedLightTimeRequest );
+    BOOST_CHECK( reconstructedElevationRequest );
+    // Copying into simulation settings must not drain the original collection's deferred list.
+    BOOST_REQUIRE_EQUAL( observedSet->getDependentVariableBookkeeping( )->getDeferredSettings( ).size( ), 1 );
+
+    computeResidualsAndDependentVariables< double, double >( observedCollection, observationSimulators, bodies );
+
+    std::map< double, Eigen::VectorXd > prefitLightTimeHistory = observedCollection->getDependentVariableHistory( lightTimeSettings );
+    std::map< double, Eigen::VectorXd > prefitElevationHistory = observedCollection->getDependentVariableHistory( elevationSettings );
+
+    BOOST_REQUIRE_EQUAL( prefitLightTimeHistory.size( ), observationTimes.size( ) );
+    BOOST_REQUIRE_EQUAL( prefitElevationHistory.size( ), observationTimes.size( ) );
+    BOOST_REQUIRE_EQUAL( simulatedWithDependentVariables.dependentVariables.size( ), observationTimes.size( ) );
+
+    BOOST_REQUIRE( observedSet->getDependentVariableBookkeeping( ) != nullptr );
+    BOOST_CHECK( observedSet->getDependentVariableBookkeeping( )->getDeferredSettings( ).empty( ) );
+    BOOST_CHECK_EQUAL( observedSet->getDependentVariableBookkeeping( )->getDependentVariableSettings( ).size( ), 2 );
+
+    for( const auto& entry : prefitLightTimeHistory )
+    {
+        const Eigen::VectorXd& prefitComponents = entry.second;
+        BOOST_REQUIRE_EQUAL( prefitComponents.size( ), 1 );
+        BOOST_CHECK_GT( prefitComponents( 0 ), 0.0 );
+
+        const Eigen::VectorXd& simulatedComponents = simulatedWithDependentVariables.dependentVariables.at( entry.first );
+        BOOST_REQUIRE_EQUAL( simulatedComponents.size( ), 1 );
+        BOOST_CHECK_CLOSE_FRACTION( prefitComponents( 0 ), simulatedComponents( 0 ), 1.0E-12 );
+
+        BOOST_REQUIRE_EQUAL( prefitElevationHistory.at( entry.first ).size( ), 1 );
+        BOOST_CHECK( prefitElevationHistory.at( entry.first )( 0 ) == prefitElevationHistory.at( entry.first )( 0 ) );
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END( )

@@ -529,6 +529,30 @@ public:
         return dependentVariableBookkeeping_;
     }
 
+    //! Replace the dependent-variable bookkeeping. Used after a pre-fit residual/dependent-variable
+    //! computation so that deferred settings resolved at simulate-time (e.g. light-time correction
+    //! components) can be looked up on the original observation set.
+    void setDependentVariableBookkeeping(
+            const std::shared_ptr< simulation_setup::ObservationDependentVariableBookkeeping >& dependentVariableBookkeeping )
+    {
+        if( dependentVariableBookkeeping != nullptr )
+        {
+            if( dependentVariableBookkeeping->getObservableType( ) != observableType_ )
+            {
+                throw std::runtime_error(
+                        "Error when setting ObservationDependentVariableBookkeeping in SingleObservationSet, "
+                        "observable type is incompatible." );
+            }
+            if( !( dependentVariableBookkeeping->getLinkEnds( ) == linkEnds_ ) )
+            {
+                throw std::runtime_error(
+                        "Error when setting ObservationDependentVariableBookkeeping in SingleObservationSet, "
+                        "link ends are incompatible." );
+            }
+        }
+        dependentVariableBookkeeping_ = dependentVariableBookkeeping;
+    }
+
     //! Function that returns the time history of all observation dependent variables. It must be noted that the reported epochs are the times at which the
     //! observations are computed/acquired, which might differ from the times at which the dependent variables are evaluated.
     std::map< TimeType, Eigen::VectorXd > getDependentVariableHistory( )
